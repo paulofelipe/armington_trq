@@ -157,14 +157,16 @@ class ArmingtonTRQ:
 
     Parameters (vectors with one entry per region, except eta/sigma):
         regions : region names.
-        v0      : base values; base quantities q0 = v0 (p0 = 1).
+        v0      : base values at consumer prices, i.e. including the initial
+                  tariff t0; base quantities q0 = v0 (p0 = 1).
         eta     : total demand elasticity (scalar).
         sigma   : Armington elasticity of substitution (scalar).
         eps     : supply price elasticity by region.
         t0      : initial reference tariffs (ad valorem).
         qbar    : quota volume (0 = region without quota).
-        t_in    : in-quota tariff (ad valorem).
-        t_out   : out-of-quota tariff (ad valorem).
+        t_in    : in-quota tariff (ad valorem); for regions without a quota,
+                  the new tariff (set it equal to t0 to keep it unchanged).
+        t_out   : out-of-quota tariff (ad valorem); ignored without a quota.
 
     Example:
         >>> model = ArmingtonTRQ(qbar=(0, 30, 0), t_out=(0, 0.8, 0))
@@ -274,35 +276,58 @@ class ArmingtonTRQ:
         return self
 
     def welfare(self):
-        """Welfare decomposition for the domestic origin (region 0)."""
+        """Welfare decomposition for the domestic origin (region 0).
+
+        Changes are relative to the base, where consumer prices are 1 and the
+        tariffs `t0` apply. Tariffs are levied on the price received by the
+        exporter, p / (1 + t). For regions with a quota, omega on in-quota
+        volume is quota rent; omega on out-of-quota volume is tariff revenue.
+        The base is assumed to have no quota rent (`t0` is all revenue), and
+        the quota rent is assumed to stay with the domestic economy.
+        """
         self._check_solved()
         dom = 0
         eps_dom = self.eps[dom]
         base_exp = self.q0.sum()
+        t_eff = self.vars_out["t_eff"]
 
-        # Delta CS (total demand curve / expenditure function E = u * P)
-        dCS = -base_exp * (self.vars_out["P"] - 1.0)
+        # Delta CS: exact area under the total demand curve Q = P ** -eta,
+        # -base_exp * integral of P ** -eta from 1 to P (-ln P if eta = 1)
+        log_P = np.log(self.vars_out["P"])
+        a = 1.0 - abs(self.eta)
+        dCS = -base_exp * (np.expm1(a * log_P) / a if a != 0 else log_P)
 
-        # Delta PS (domestic production; taup = 1 since t0[0] = 0)
-        dPS = self.q0[dom] * (self.p_eq[dom] ** (eps_dom + 1.0) - 1.0) / (eps_dom + 1.0)
+        # Prices received by suppliers, in the base and in the new equilibrium
+        ps0 = 1.0 / (1.0 + self.t0)
+        ps = self.p_eq / (1.0 + t_eff)
 
-        # Tariff revenue + quota rent (tariffed origins = regions with a quota)
-        quota_imports = self.qd_out[self.quota_idx]
-        tar_rev = np.sum(self.t_in[self.quota_idx] * quota_imports)
-        quota_rent = np.sum(self.omega[self.quota_idx] * quota_imports)
+        # Delta PS (domestic production)
+        dPS = (ps0[dom] * self.q0[dom]
+               * ((ps[dom] / ps0[dom]) ** (eps_dom + 1.0) - 1.0)
+               / (eps_dom + 1.0))
+
+        # Tariff revenue (all regions) and quota rent (in-quota volume only)
+        in_quota = np.minimum(self.qd_out, self.qbar)  # 0 without a quota
+        quota_rent = np.sum(self.omega * ps * in_quota)
+        tar_rev = np.sum(t_eff * ps * self.qd_out) - quota_rent
+        tar_rev0 = np.sum(self.t0 * ps0 * self.q0)
+        dRev = tar_rev - tar_rev0
 
         return {
             "dCS": dCS,
             "dPS": dPS,
+            "tar_rev0": tar_rev0,
             "tar_rev": tar_rev,
+            "dRev": dRev,
             "quota_rent": quota_rent,
-            "total": dCS + dPS + tar_rev + quota_rent,
+            "total": dCS + dPS + dRev + quota_rent,
             "base_exp": base_exp,
         }
 
     def summary(self):
         """Headline results in the format of the USITC working paper tables
-        (subject region = first region with a quota; domestic = region 0)."""
+        (subject region = first region with a quota; domestic = region 0).
+        `quota_regions` has the results of every region with a quota."""
         self._check_solved()
         dom = 0
         subj = self.quota_idx[0] if len(self.quota_idx) else 1
@@ -313,6 +338,16 @@ class ArmingtonTRQ:
             "volume_subj": self.qd_out[subj],
             "output_dom_pct": self.quantity_change_pct[dom],
             "volume_subj_pct": self.quantity_change_pct[subj],
+            "quota_regions": {
+                self.regions[i]: {
+                    "price_pct": self.price_change_pct[i],
+                    "volume": self.qd_out[i],
+                    "volume_pct": self.quantity_change_pct[i],
+                    "omega": self.omega[i],
+                    "regime": self._regime(i),
+                }
+                for i in self.quota_idx
+            },
         }
 
     def _regime(self, i):
@@ -350,11 +385,14 @@ class ArmingtonTRQ:
         def pct(x):
             return 100.0 * x / w["base_exp"]
 
-        print("\n=== Welfare of the domestic origin (Brazil) - vs base p=1, t0=0 ===")
+        print(f"\n=== Welfare of the domestic origin ({self.regions[0]}) - "
+              "vs base p=1, tariffs t0 ===")
         print(f"ΔCS consumers         = {w['dCS']:8.4f}  ({pct(w['dCS']):6.2f}% base spend)")
         print(f"ΔPS producers (dom)   = {w['dPS']:8.4f}  ({pct(w['dPS']):6.2f}% base spend)")
-        print(f"Tariff revenue        = {w['tar_rev']:8.4f}  (t_in x quota imports)")
-        print(f"Quota rent            = {w['quota_rent']:8.4f}  (ω x quota imports)")
+        print(f"ΔTariff revenue       = {w['dRev']:8.4f}  ({pct(w['dRev']):6.2f}% base spend; "
+              f"{w['tar_rev0']:.4f} -> {w['tar_rev']:.4f})")
+        print(f"Quota rent            = {w['quota_rent']:8.4f}  ({pct(w['quota_rent']):6.2f}% base spend; "
+              "ω on in-quota imports)")
         print(f"Total welfare         = {w['total']:8.4f}  ({pct(w['total']):6.2f}% base spend)")
 
     def plot_welfare(self, save=None):
@@ -363,14 +401,14 @@ class ArmingtonTRQ:
         labels = [
             "Consumers\n(ΔCS)",
             "Producers\n(ΔPS)",
-            "Tariff\nrevenue",
+            "Tariff\nrevenue (Δ)",
             "Quota\nrent",
             "Total\nwelfare",
         ]
         # Everything is plotted as % of base spend
         to_pct = 100.0 / w["base_exp"]
         components = to_pct * np.array(
-            [w["dCS"], w["dPS"], w["tar_rev"], w["quota_rent"]])
+            [w["dCS"], w["dPS"], w["dRev"], w["quota_rent"]])
         total = to_pct * w["total"]
         tips = np.cumsum(components)          # running total after each bar
         bottoms = tips - components           # where each bar starts
@@ -411,7 +449,7 @@ class ArmingtonTRQ:
                          fontsize=14, fontweight="bold", loc="left", pad=30,
                          color="#1a1a1a")
             ax.text(0, 1.005,
-                    "Change in equivalent utility, as % of base spend (p = 1, t₀ = 0).",
+                    "Change in economic surplus, as % of base spend (p = 1, tariffs t₀).",
                     transform=ax.transAxes, fontsize=9.5, color="#666666",
                     ha="left")
             fig.text(0.01, 0.02,

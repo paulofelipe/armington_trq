@@ -12,8 +12,6 @@ Usage:  uv run python main.py [--plot]
 
 import sys
 
-sys.path.insert(0, "src")
-
 from armington_trq import ArmingtonTRQ
 
 # Table 2 inputs are the ArmingtonTRQ defaults: shares 60/30/10, market size
